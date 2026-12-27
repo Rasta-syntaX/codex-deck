@@ -64,13 +64,32 @@ def inspect_package(archive):
         "bin/runtime.cjs",
         "bin/runtimes.json",
         "deck/style.tcss",
-        "deck/viewer.html",
+        "desktop/assets/deck.icns",
+        "desktop/assets/deck.ico",
+        "desktop/assets/deck.png",
+        "desktop/macos/DeckApp.swift",
+        "desktop/macos/DeckDialogs.swift",
+        "desktop/macos/DeckGrid.swift",
+        "desktop/macos/DeckModel.swift",
+        "desktop/macos/Info.plist",
+        "desktop/macos/build.sh",
+        "desktop/windows/App.xaml",
+        "desktop/windows/App.xaml.cs",
+        "desktop/windows/CodexDeck.csproj",
+        "desktop/windows/DeckService.cs",
+        "desktop/windows/MainWindow.cs",
+        "desktop/windows/PaneView.cs",
+        "desktop/windows/Requests.cs",
+        "desktop/windows/Transcript.cs",
+        "desktop/windows/app.manifest",
     }
     expected.update(
         "deck/" + name + ".py"
         for name in (
             "__init__", "app", "commands", "compose", "engine", "formatting", "gallery", "inbox",
-            "library", "media", "model", "routines", "rpc", "updates", "usage", "viewer", "views", "workflow",
+            "native", "terminal_grid", "terminal_content", "terminal_images",
+            "graphic", "grid_inbox", "grid_content", "library", "media",
+            "model", "routines", "rpc", "updates", "usage", "viewer", "views", "workflow",
         )
     )
     hashes = {}
@@ -165,7 +184,8 @@ def check_installed(prefix, cwd, env, hashes, *, node, live=False):
     # All remaining local runs must work without a download.
     env["CODEX_DECK_NO_DOWNLOAD"] = "1"
     help_text = launch("--help")
-    require("--disconnect-browser" in help_text and "codex-deck login" in help_text, "Incomplete help text")
+    require("--disconnect-browser" in help_text and "codex-deck login" in help_text
+            and "--gui" in help_text and "adaptive" in help_text, "Incomplete help text")
     if not env.get("CODEX_HOME"):
         raise RuntimeError("The fresh installation must use an isolated Codex home.")
     # Test explicitly against the npm binary even when this machine has Desktop.
@@ -256,6 +276,10 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--managed", action="store_true")
     parser.add_argument(
+        "--cached", action="store_true",
+        help="use npm's existing local cache with network access disabled for npm",
+    )
+    parser.add_argument(
         "--skip-hooks", action="store_true",
         help="verify fallback setup for users whose npm policy ignores lifecycle scripts",
     )
@@ -316,6 +340,10 @@ def main():
             npm_config_update_notifier="false",
             npm_config_fetch_retries="1",
         )
+        if args.cached:
+            cache = os.environ.get("npm_config_cache")
+            require(cache and Path(cache).is_absolute(), "Run through npm with a local cache.")
+            npm_env.update(npm_config_cache=cache, npm_config_offline="true")
 
         def npm(*params):
             options = [] if params[0] == "install" and not args.skip_hooks else ["--ignore-scripts"]

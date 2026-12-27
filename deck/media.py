@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -27,7 +28,6 @@ _MAGIC = re.compile(r"data:image/(png|jpe?g|gif|webp);base64,", re.I)
 _MARKDOWN = re.compile(r"!\[([^\]\r\n]{0,256})\]\([ \t]*")
 _PIXELS = Path(__file__).resolve().parents[1] / "bin" / "pixels.cjs"
 _DECODERS = threading.BoundedSemaphore(2)
-_LEVELS = bytes((n + 25) // 51 for n in range(256))
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class Picture:
     source: str
 
 
-def image_type(data: bytes) -> str | None:
+def image_info(data: bytes) -> tuple[str, int, int] | None:
     """Identify raster headers before caching, decoding or exporting an image."""
     if not 24 <= len(data) <= MAX_BYTES:
         return None
@@ -86,7 +86,12 @@ def image_type(data: bytes) -> str | None:
             return None
     else:
         return None
-    return kind if 0 < w <= 32768 and 0 < h <= 32768 and w * h <= MAX_PIXELS else None
+    return (kind, w, h) if 0 < w <= 32768 and 0 < h <= 32768 and w * h <= MAX_PIXELS else None
+
+
+def image_type(data: bytes) -> str | None:
+    info = image_info(data)
+    return info[0] if info else None
 
 
 def _link(info):
@@ -354,12 +359,62 @@ def _node():
     raise FileNotFoundError("Node is unavailable.")
 
 
-@lru_cache(maxsize=16)
-def _sample(path, stamp, width, height, zoom, pan_x, pan_y):
+def decoder_input(image):
+    """Use an installed system codec for the first GIF or WebP frame, without a GUI."""
+    kind = image_type(image)
+    if kind in ("png", "jpg"):
+        return image
+    if kind not in ("gif", "webp"):
+        raise ValueError("Unsupported picture.")
+    if sys.platform == "win32":
+        shell = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        if not shell.is_absolute():
+            raise ValueError("No system PowerShell available.")
+        script = """
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName PresentationCore
+        $source = [IO.MemoryStream]::new()
+        [Console]::OpenStandardInput().CopyTo($source)
+        $source.Position = 0
+        $decoder = [Windows.Media.Imaging.BitmapDecoder]::Create($source, 'IgnoreColorProfile', 'OnDemand')
+        $frame = $decoder.Frames[0]
+        if ($frame.PixelWidth * [long]$frame.PixelHeight -gt 20000000) {exit 2}
+        $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+        $encoder.Frames.Add($frame)
+        $out = [IO.MemoryStream]::new()
+        $encoder.Save($out)
+        if ($out.Length -gt 16777216) {exit 2}
+        $out.WriteTo([Console]::OpenStandardOutput())
+        """
+        png = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+            input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+    elif sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / ("frame." + kind)
+            target = Path(directory) / "frame.png"
+            source.write_bytes(image)
+            subprocess.run(
+                ["/usr/bin/sips", "-s", "format", "png", str(source), "--out", str(target)],
+                check=True, timeout=10, capture_output=True,
+            )
+            png = read_image(target)
+    else:
+        raise ValueError("Use PNG or JPEG on this system.")
+    if image_type(png) != "png":
+        raise ValueError("Cannot decode this image. Try a PNG or JPEG copy.")
+    return png
+
+
+def _render(path, width, height, zoom, pan_x, pan_y, *, sixel=False):
     # Pass bytes on stdin, never a model-provided path or shell expression.
     with _DECODERS:
-        image = read_image(path)
-        dims = map(str, (width, height, zoom, pan_x, pan_y))
+        image = decoder_input(read_image(path))
+        dims = list(map(str, (width, height, zoom, pan_x, pan_y)))
+        if sixel:
+            dims.append("--sixel")
         result = subprocess.run(
             [_node(), "--max-old-space-size=192", str(_PIXELS), *dims],
             input=image,
@@ -370,16 +425,33 @@ def _sample(path, stamp, width, height, zoom, pan_x, pan_y):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
     w, h = int.from_bytes(result[:2]), int.from_bytes(result[2:4])
-    if not (0 < w <= width and 0 < h <= height and len(result) == 4 + w * h * 3):
+    if not (0 < w <= width and 0 < h <= height):
+        raise ValueError("Invalid thumbnail dimensions.")
+    if sixel:
+        # Only Deck supplies the raster header and terminal control sequences.
+        payload = result[4:]
+        header = f'\x1bPq"1;1;{w};{h}'
+        if len(header) + len(payload) + 2 > 8 * 1024 * 1024 or not re.fullmatch(rb"#[?-~0-9!#$;-]+", payload):
+            raise ValueError("Invalid SIXEL data.")
+        return header + payload.decode("ascii") + "\x1b\\"
+    if len(result) != 4 + w * h * 3:
         raise ValueError("Incomplete thumbnail.")
     return w, h, result[4:]
 
 
-def _pixels(path, width, height, zoom, pan_x, pan_y):
+def _image_key(path):
     file = _plain_path(os.fspath(path))
     info = _image_stat(file)
-    stamp = info.st_mtime_ns, info.st_size, info.st_ino
-    return _sample(str(file), stamp, width, height, zoom, pan_x, pan_y)
+    return str(file), (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+@lru_cache(maxsize=16)
+def _sample(path, stamp, width, height, zoom, pan_x, pan_y):
+    return _render(path, width, height, zoom, pan_x, pan_y)
+
+
+def _pixels(path, width, height, zoom, pan_x, pan_y):
+    return _sample(*_image_key(path), width, height, zoom, pan_x, pan_y)
 
 
 def preview(path, cols, rows, *, zoom=1, pan_x=0.5, pan_y=0.5) -> Text:
@@ -389,7 +461,7 @@ def preview(path, cols, rows, *, zoom=1, pan_x=0.5, pan_y=0.5) -> Text:
             path, max(1, min(cols, 240)), max(1, min(rows, 120)) * 2, zoom, pan_x, pan_y
         )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return Text("Preview unavailable · Open original", style="dim")
+        return Text("Preview unavailable · Try PNG or JPEG", style="dim")
     text = Text(no_wrap=True, overflow="crop")
     for y in range(0, h, 2):
         if y:
@@ -403,47 +475,16 @@ def preview(path, cols, rows, *, zoom=1, pan_x=0.5, pan_y=0.5) -> Text:
     return text
 
 
-def _run(count, mask):
-    symbol = chr(63 + mask)
-    return f"!{count}{symbol}" if count > 3 else symbol * count
+@lru_cache(maxsize=4)
+def _frame(path, stamp, width, height, zoom, pan_x, pan_y):
+    return _render(path, width, height, zoom, pan_x, pan_y, sixel=True)
 
 
 def sixel(path, width, height, *, zoom=1, pan_x=0.5, pan_y=0.5) -> str:
-    """Encode a bounded 216-colour SIXEL frame. Only the delimiters are controls."""
+    """Return a bounded, image-specific 256-color SIXEL frame."""
+    if width < 1 or height < 1:
+        return ""
     try:
-        w, h, rgb = _pixels(
-            path, max(1, min(width, 1200)), max(1, min(height, 900)), zoom, pan_x, pan_y
-        )
+        return _frame(*_image_key(path), min(width, 1200), min(height, 900), zoom, pan_x, pan_y)
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
-    output = [f'\x1bPq"1;1;{w};{h}']
-    palette = set()
-    rgb = rgb.translate(_LEVELS)
-    for y in range(0, h, 6):
-        bands = {}
-        for x in range(w):
-            for dy in range(min(6, h - y)):
-                i = 3 * ((y + dy) * w + x)
-                r, g, b = rgb[i : i + 3]
-                index = 36 * r + 6 * g + b
-                if index not in palette:
-                    output.append(f"#{index};2;{20 * r};{20 * g};{20 * b}")
-                    palette.add(index)
-                band = bands.setdefault(index, {})
-                band[x] = band.get(x, 0) | (1 << dy)
-        if y:
-            output.append("-")
-        # Sparse colour planes omit trailing blanks. X is inserted in ascending order.
-        for index, band in bands.items():
-            output.append("$#" + str(index))
-            cursor = count = mask = 0
-            for x, value in band.items():
-                if x != cursor or value != mask:
-                    output.append(_run(count, mask))
-                    output.append(_run(x - cursor, 0))
-                    count, mask = 0, value
-                count += 1
-                cursor = x + 1
-            output.append(_run(count, mask))
-    output.append("\x1b\\")
-    return "".join(output)

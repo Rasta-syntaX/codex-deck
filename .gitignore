@@ -23,6 +23,8 @@ data/
 
 # Build output and tools
 /outputs/
+/desktop/windows/bin/
+/desktop/windows/obj/
 /vendor/bin/
 node_modules/
 *.tgz

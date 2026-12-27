@@ -4,7 +4,7 @@ Use [Node.js](https://nodejs.org/en/download) 22 or newer with npm. The package 
 
 ## Install from npm
 
-One command installs [Codex Deck](https://www.npmjs.com/package/codex-deck-cli). Version 2.0 includes Codex, image decoders and automatic Python setup. Keep npm's default optional dependencies enabled. Installation requires internet access to npm and, when Python is missing, GitHub release downloads.
+One command installs [Codex Deck](https://www.npmjs.com/package/codex-deck-cli). Deck includes Codex, image decoders and automatic Python setup. Keep npm's default optional dependencies enabled. Installation requires internet access to npm and, when Python is missing, GitHub release downloads.
 
 ```sh
 npm i -g codex-deck-cli
@@ -12,21 +12,40 @@ npm i -g codex-deck-cli
 
 Run `codex-deck` in your project folder. Existing Codex users keep their sign-in. New users can choose **Open browser** on first launch. Complete sign-in in the browser, then return to the terminal. Use `/login` to reopen the prompt. For a terminal-based sign-in, run `codex-deck login` or `codex-deck login --device-auth`. Use `codex-deck login status` to check it. All model requests use your account.
 
-For a one-off run, use `npx codex-deck-cli@latest`. The registry serves the most recent published version. If you received the packaged ZIP, extract it once and keep the `.tgz` compressed. In the extracted folder, install the supplied build directly with `npm i -g ./codex-deck-cli-2.0.0.tgz`.
+For a one-off run, use `npx codex-deck-cli@latest`. The registry serves the most recent published version. If you received the packaged **2.2.3** ZIP, extract it once and keep the `.tgz` compressed. In the extracted folder, install that exact build with `npm i -g ./codex-deck-cli-2.2.3.tgz`.
 
-## First five shortcuts
+## Start the terminal grid
 
-- **Ctrl+K** searches commands. Try `/workflow review` to prepare a team review, then edit the instructions before you send.
+Run `codex-deck` from a project folder. For a review with a read-only sandbox, start with `codex-deck --read-only`. To reopen recent chats in separate panes, use `codex-deck --latest --mode solo`.
+
+The default **Adaptive** grid gives decisions more room and protects a draft in progress. Older profiles keep their saved layout. Press **F4** to change it or start with `codex-deck --layout adaptive`. Drag a divider, press **Ctrl+T** to resize or **Ctrl+L** to lock. **F12** shows token details.
+
+## First five terminal shortcuts
+
+- **Ctrl+K** searches commands, agents, messages and file changes. Type **@** after a space in your draft to review an excerpt from another pane.
 - **Ctrl+B** collects questions, approvals and supported tool forms across all conversations.
 - **Ctrl+O** accepts an image, audio, or local reference path. **Ctrl+Y** reads an image from the clipboard. Enter sends the message with your selected attachments.
-- **Ctrl+G** opens the live image gallery. Select pictures with **Space**, compare with **C**, attach with **A** or annotate in the local viewer with **V**.
-- **F1** lists more controls. Use `/workspace save work` to remember a layout and `/workspace load work` to restore it. Finish outstanding work first. Drafts and queued messages stay in memory only.
+- **Ctrl+G** opens the image gallery. Select pictures with **Space**, compare with **C** or press **V** to annotate inside the terminal. **A** adds your selection to the draft.
+- **F1** lists more controls. Use `/workspace save work` to remember your grid and `/workspace load work` to restore it after finishing active work. Only `/workspace save-drafts work` includes unsent text, stored in plain text after confirmation. Queued messages stay in memory.
 
 ## Choose a project
 
 Press **F3** in an empty pane or **Ctrl+N** to start another chat. Search by project name or folder and check the path. If you type first, Deck asks where to send that first message. Press **Esc** to keep your draft.
 
 Deck inherits the local Codex permissions for that project. Check the bottom bar or use **F11** or **/access** to choose a different mode for this folder until Deck closes. **Full Access** allows commands without routine approval, network access and changes outside the project. Use it only in folders you trust.
+
+## Optional native app
+
+Run `codex-deck --gui` in your project folder to open a separate native window. You can close the launching terminal after the app starts. The window has its own sessions and unsaved drafts. Finish active work before closing it.
+
+The launcher reuses an installed app for this version and architecture. If missing, it builds one on the first launch. These build tools apply only to the native app.
+
+| Platform | First build | App location |
+| --- | --- | --- |
+| Windows, WinUI 3 | .NET 8 SDK and access to NuGet packages | `%LOCALAPPDATA%\Codex Deck\Desktop` |
+| macOS 14 or later, SwiftUI | Swift 5.9 or newer with Command Line Tools or Xcode 15+ | `~/Library/Application Support/Codex Deck/Desktop` |
+
+If the build fails, keep using `codex-deck` in the terminal. Check `dotnet --list-sdks` on Windows or `xcrun swiftc --version` on macOS before retrying. [Native controls](https://github.com/Shudufhadzo/codex-deck/blob/main/docs/guide.md#native-app)
 
 ## Update Codex Deck
 

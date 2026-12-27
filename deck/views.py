@@ -16,9 +16,11 @@ from textual.widgets.option_list import Option
 
 from .library import chat_rows, cloud_session, dated, web_projects
 from .gallery import InlinePicture
-from .formatting import format_message
-from .model import compact, effort_label, normalize_item, safe, title_of
+from .formatting import format_diff, format_message, format_plan
+from .grid_content import page_for
+from .model import compact, effort_label, safe, title_of
 from .rpc import cloud_tasks
+from .terminal_content import copy_text, latest_result, transcript_rows
 
 INK = "#060817"
 TEAL = "#32ffcb"
@@ -31,6 +33,11 @@ PURPLE = "#bb91ff"
 PINK = "#ff72e4"
 LIME = "#b8ff52"
 BADGES = (TEAL, BLUE, PINK, PURPLE, GOLD, LIME)
+SAGE = "#a9dfbc"
+AMBER = "#ffcb81"
+STONE = "#a8adb5"
+CORAL = "#f19f93"
+PAPER = "#efefec"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 COLORS = {
     "You": BLUE,
@@ -51,7 +58,13 @@ COLORS = {
 }
 
 
-def status_color(pane):
+def status_color(pane, graphite=False):
+    if graphite:
+        if pane.display_status == "Needs input":
+            return AMBER
+        if pane.display_status in {"Failed", "Offline", "Stopped", "Interrupted"}:
+            return CORAL
+        return SAGE if pane.active else STONE
     if pane.display_status in {"Failed", "Offline", "Stopped", "Interrupted"}:
         return RED
     if pane.display_status in {"Needs input", "Retrying", "Starting", "Loading"}:
@@ -63,29 +76,41 @@ def status_color(pane):
     return BLUE if pane.display_status == "Following" else TEAL if pane.active else MUTED
 
 
-def transcript(pane, display, mode):
+def transcript(pane, display, mode, *, graphite=False, summary=False, history=None, loading=""):
     text = Text(no_wrap=False, overflow="fold")
-    visible = []
-    budget = 55000
-    for item in reversed(pane.items.values()):
-        label, value = normalize_item(item, display)
-        value = safe(value).strip()
-        if not value:
-            continue
-        visible.append((label, value[-16000:]))
-        budget -= min(len(value), 16000)
-        if budget <= 0 or len(visible) >= 380:
-            break
-    for label, value in reversed(visible):
-        command = label in {"Tool", "Run", "Search", "Files", "Team"}
+    for row in transcript_rows(pane, display, summary=summary, history=history):
+        label, value = row["label"], row["text"]
+        command = row["kind"] in {"tool", "command", "search", "diff", "team"} or label == "Team"
         if text:
             text.append("\n" if command else "\n\n")
-        text.append(label + "  ", style="bold " + COLORS.get(label, MUTED))
-        if label == "Codex":
-            text.append_text(format_message(value))
+        color = COLORS.get(label, MUTED)
+        if graphite:
+            color = {"Failed": CORAL, "Error": CORAL, "Question": AMBER, "Codex": SAGE}.get(label, STONE)
+        if row.get("status") in {"Failed", "Declined"}:
+            color = CORAL if graphite else RED
+        text.append(label + "  ", style="bold " + color)
+        if row.get("status") and command:
+            details = row["status"] + (f" · exit {row['exit']}" if "exit" in row else "")
+            text.append(details + "  ", style=color)
+        if row["kind"] == "diff" and not summary:
+            text.append_text(format_diff(value, preview=history is None and display == "compact"))
+        elif row["kind"] == "plan" and not summary:
+            text.append_text(format_plan(value, graphite=graphite))
+        elif label in {"Codex", "ChatGPT"}:
+            text.append_text(format_message(value, graphite=graphite))
+        elif graphite:
+            text.append(value, style=STONE if command else PAPER)
         else:
             text.append(value, style="#d4bdff" if label == "Summary" else MUTED if command else WHITE)
     if not text:
+        if loading:
+            return Text(loading, style=STONE if graphite else MUTED, no_wrap=True, overflow="ellipsis")
+        if graphite and not pane.thread:
+            if mode == "live":
+                return Text("Waiting for a local session…", style=STONE)
+            if mode == "auto" and pane.slot == 0:
+                return Text("Start a task here. Use /team to assign helpers.", style=PAPER)
+            return Text("F2  Open a chat    F3  Choose a project", style=STONE)
         if pane.thread:
             text.append(
                 "Waiting for activity…" if pane.child else "No saved messages yet.", style=MUTED
@@ -145,9 +170,12 @@ class Details(Vertical):
         width = self.size.width
         if width < 12:
             return
+        labels = tuple(self.app.engine.loading_label(pane) for pane in panes)
         key = (
+            labels,
             width,
             self.size.height,
+            board.stable_order,
             selected,
             model,
             board.mode,
@@ -175,8 +203,17 @@ class Details(Vertical):
         ready = [p.usage for p in panes if p.usage is not None]
         total = sum(usage.total for usage in ready) if ready else None
         label = "Split" if shape[0] == 1 and shape[1] > 1 else f"{shape[0]}×{shape[1]}"
-        heading = Text("DETAILS", style="bold " + TEAL)
-        heading.append(label.rjust(max(4, width - 7)), style=BLUE)
+        accent, hint = (SAGE, STONE) if board.stable_order else (TEAL, BLUE)
+        highlight = SAGE if board.stable_order else LIME
+        heading = Text("DETAILS", style="bold " + accent)
+        heading.append(label.rjust(max(4, width - 7)), style=hint)
+        if all(labels) and not ready and not any(p.items for p in panes):
+            # The agent names and token totals are not known yet.
+            heading.append("\n" + labels[selected], style=hint)
+            self.summary.update(heading)
+            self.agents.clear_options()
+            self.breakdown.update("")
+            return
         heading.append("\n")
         heading.append_text(
             aligned(
@@ -189,7 +226,11 @@ class Details(Vertical):
         tall = self.size.height >= len(panes) * 2 + 16
         options = []
         for index, p in enumerate(panes):
-            dot = status_color(p)
+            if labels[index] and not (p.items or p.usage):
+                line = Text(f"  {index + 1} {labels[index]}", style=hint, no_wrap=True, overflow="ellipsis")
+                options.append(Option(line, id=str(p.slot)))
+                continue
+            dot = status_color(p, board.stable_order)
             title = (
                 ("Lead" if p.slot == 0 and board.mode == "auto" else "Codex")
                 if not p.child
@@ -202,11 +243,11 @@ class Details(Vertical):
                     f"{index + 1} {name}",
                     p.usage.total if p.usage else None,
                     width - 3,
-                    LIME if index == selected else WHITE,
+                    highlight if index == selected else WHITE,
                 )
             )
             if tall:
-                line.append("\n  " + safe(compact(p.display_status, width - 4)), style=MUTED)
+                line.append("\n  " + safe(compact(labels[index] or p.display_status, width - 4)), style=MUTED)
             options.append(Option(line, id=str(p.slot)))
         before = self.agents.highlighted
         scroll = self.agents.scroll_y
@@ -218,15 +259,18 @@ class Details(Vertical):
             self.agents.scroll_to_highlight()
         pane = panes[selected]
         usage = pane.usage
+        if labels[selected] and usage is None:
+            self.breakdown.update(Text(labels[selected], style=hint))
+            return
         details = Text(
-            f"Codex {selected + 1}  ", style="bold " + TEAL, no_wrap=True, overflow="ellipsis"
+            f"Codex {selected + 1}  ", style="bold " + accent, no_wrap=True, overflow="ellipsis"
         )
-        details.append(safe(pane.display_status), style=status_color(pane))
+        details.append(safe(pane.display_status), style=status_color(pane, board.stable_order))
         details.append("\n")
         if pane.reference:
-            details.append(safe(pane.origin), style=BLUE)
+            details.append(safe(pane.origin), style=hint)
         else:
-            details.append(f"{safe(pane.model or model)} · {effort_label(pane.effort)}", style=BLUE)
+            details.append(f"{safe(pane.model or model)} · {effort_label(pane.effort)}", style=hint)
         details.append("\n")
         for name, attr in (
             ("Total", "total"),
@@ -237,9 +281,10 @@ class Details(Vertical):
             ("Last call", "last"),
             ("Context cap", "window"),
         ):
-            color = {"total": LIME, "inputs": BLUE, "outputs": TEAL, "reasoning": PINK}.get(
-                attr, WHITE
-            )
+            color = {
+                "total": highlight, "inputs": hint, "outputs": accent,
+                "reasoning": STONE if board.stable_order else PINK,
+            }.get(attr, WHITE)
             details.append_text(aligned(name, getattr(usage, attr, None), width, color))
             details.append("\n")
         note = (
@@ -269,14 +314,50 @@ class Composer(TextArea):
         )
 
     def on_key(self, event: events.Key):
+        if (event.character == "@" and not self.read_only and self.selection.is_empty
+                and self.cursor_at_end_of_text and self.text.strip() and self.text[-1].isspace()
+                and len(self.app.screen_stack) == 1):
+            event.prevent_default()
+            event.stop()
+            self.app.menu("mention-inline", self.slot, self.text)
+            return
         if event.key in {"enter", "shift+enter", "ctrl+j", "alt+enter"}:
             event.prevent_default()
             event.stop()
             if event.key == "enter":
-                if self.text.strip():
+                panes = self.app.engine.board.panes
+                if self.slot < len(panes) and (self.text.strip() or panes[self.slot].attachments):
                     self.post_message(self.Submit(self.slot, self.text))
             else:
                 self.insert("\n")
+
+    async def _on_paste(self, event: events.Paste):
+        # Textual runs the base handler for ordinary text unless explicitly prevented.
+        if self.read_only or len(self.app.screen_stack) != 1:
+            return
+        from .compose import pasted_paths
+
+        event.stop()
+        if pasted_paths(event.text):
+            event.prevent_default()
+            self.app.menu("paste-paths", self.slot, event.text)
+
+
+class TranscriptViewport(VerticalScroll):
+    """Track deliberate scrollback independently of layout-driven adjustments."""
+
+    reading_back = False
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp):
+        if self.scroll_y > 0 and not (event.ctrl or event.shift):
+            self.reading_back = True
+
+    def watch_scroll_y(self, old_value, new_value):
+        super().watch_scroll_y(old_value, new_value)
+        if self.is_vertical_scroll_end:
+            self.reading_back = False
+        elif self.is_vertical_scrollbar_grabbed:
+            self.reading_back = True
 
 
 class Panel(Vertical):
@@ -285,13 +366,23 @@ class Panel(Vertical):
         self.last_signature = self.last_heading = None
         self.state = None
         self.header_line = Static(id=f"heading-{slot}", classes="heading")
+        self.history = None
+        self.loading_earlier = False
+        self.history_button = Static(" History ", id=f"history-{slot}", classes="history-control")
+        self.earlier_button = Static(" Earlier ", id=f"earlier-{slot}", classes="earlier-control")
+        self.earlier_button.tooltip = "Load an earlier page of messages (/more)"
+        self.copy_button = Static(" Copy ", id=f"copy-{slot}", classes="copy-control")
+        self.copy_button.tooltip = "Copy latest reply or drag to another pane to review a share"
+        for control in (self.history_button, self.earlier_button, self.copy_button):
+            control.display = False
         self.expand_button = Static(" Expand ", id=f"expand-{slot}", classes="expand")
         self.expand_button.tooltip = "Expand or restore this chat (Ctrl+E)"
         self.question = Static(id=f"question-{slot}", classes="question", markup=False)
+        self.pending_request = ""
         self.question.display = False
         self.dragging = False
         self.feed = Static(classes="feed", markup=False)
-        self.viewport = VerticalScroll(self.feed, classes="viewport", can_focus=False)
+        self.viewport = TranscriptViewport(self.feed, classes="viewport", can_focus=False)
         self.picture = InlinePicture(slot)
         self.editor = Composer(slot)
         self.meta = Static(classes="meta", markup=False)
@@ -300,6 +391,9 @@ class Panel(Vertical):
     def compose(self):
         with Horizontal(classes="heading-row"):
             yield self.header_line
+            yield self.history_button
+            yield self.earlier_button
+            yield self.copy_button
             yield self.expand_button
         yield self.viewport
         yield self.picture
@@ -307,7 +401,21 @@ class Panel(Vertical):
         yield self.meta
         yield self.editor
 
+    @on(events.MouseScrollUp)
+    @on(events.MouseScrollDown)
+    @on(events.MouseScrollLeft)
+    @on(events.MouseScrollRight)
+    def contain_wheel(self, event: events.MouseEvent):
+        # Textual bubbles wheel input when a child reaches its limit. Only
+        # undocked headings and borders should pass it on to the outer grid.
+        if self.has_class("expanded") or not (
+            event.widget is self or event.screen_y == self.header_line.region.y
+        ):
+            event.stop()
+
     def on_mouse_down(self, event):
+        if self.app.grid_drag(self, event):
+            return
         if (
             self.has_class("expanded")
             and event.button == 1
@@ -334,79 +442,188 @@ class Panel(Vertical):
             event.stop()
 
     def on_click(self, event):
-        if event.widget is self.meta and self.meta.has_class("select-project"):
+        if event.widget in (self.history_button, self.copy_button, self.earlier_button):
+            event.stop()
+            if event.widget is self.copy_button:
+                self.copy_latest()
+            elif event.widget is self.earlier_button:
+                self.app.engine.schedule(self.earlier())
+            else:
+                self.toggle_history()
+        elif event.widget is self.meta and self.meta.has_class("select-project"):
             event.stop()
             self.app.action_pane(self.slot)
             self.app.action_menu("folder")
         elif event.widget in (self.header_line, self.expand_button, self.question):
             event.stop()
             self.app.action_pane(self.slot)
-            self.app.action_menu("answer" if event.widget is self.question else "expand")
+            if event.widget is self.question:
+                self.app.action_menu("answer")
+            elif event.widget is self.expand_button or not self.has_class("graphite") or self.has_class("summary"):
+                self.app.action_menu("expand")
         elif not isinstance(event.widget, Composer):
             self.screen.set_focus(self.editor, scroll_visible=False)
 
     def on_mount(self):
         self.viewport.anchor()
 
-    def render_heading(self, pane, mode, number):
-        active = pane.active and pane.display_status != "Needs input"
+    @property
+    def reading(self):
+        return self.history is not None or (
+            (self.has_class("graphite") or self.viewport.reading_back)
+            and not self.viewport.is_vertical_scroll_end
+        )
+
+    def copy_latest(self):
+        if self.state and self.app.engine.alive(self.state):
+            copy_text(self.app, latest_result(self.state, self.history))
+
+    def toggle_history(self):
+        pane = self.state
+        if pane is None or not self.app.engine.alive(pane):
+            return
+        if self.reading:
+            self.history = None
+            self.viewport.scroll_end(animate=False, immediate=True, x_axis=False)
+        else:
+            page = page_for(pane)
+            if not page["items"] and not page["more"]:
+                self.app.notice("No earlier messages in this pane.")
+                return
+            if self.has_class("summary"):
+                self.app.expanded = self.slot
+                self.app.arrange()
+            self.history = page
+        self.last_signature = None
+        self.app.paint()
+        self.viewport.scroll_end(animate=False, x_axis=False)
+
+    async def earlier(self):
+        pane, current = self.state, self.history
+        if self.loading_earlier or not current or not self.app.engine.alive(pane):
+            return
+        self.loading_earlier = True
+        try:
+            before = current["items"][0]["key"] if current["items"] else None
+            page = page_for(pane, before)
+            if not page["items"] and pane.cursor:
+                await self.app.engine.more(pane)
+                if self.history is not current or not self.app.engine.alive(pane):
+                    return
+                page = page_for(pane, before)
+            if not page["items"]:
+                self.app.notice("No earlier messages to display.")
+                return
+            self.history = page
+            self.last_signature = None
+            self.app.paint()
+            self.viewport.scroll_end(animate=False, x_axis=False)
+        finally:
+            self.loading_earlier = False
+
+    def render_heading(self, pane, mode, number, loading):
+        graphite = self.has_class("graphite")
+        waiting = graphite and bool(self.pending_request or pane.questions)
+        empty = bool(loading and not pane.items and not waiting)
+        # Empty panes already say what is loading in their transcript. When
+        # showing messages, put progress in the earlier control or the header.
+        progress = loading and not (self.loading_earlier and self.earlier_button.display)
+        active = (pane.active or bool(progress)) and not empty and not waiting and pane.display_status != "Needs input"
         icon = (
             SPINNER[int(time.monotonic() * 8) % len(SPINNER)]
             if active
             else ("✓" if pane.display_status in {"Done", "Completed"} else "●")
         )
         width = self.header_line.size.width
-        key = (pane.name, pane.project_name, pane.display_status, pane.child, pane.folder, mode, number, width, icon)
+        status_label = "Needs you" if waiting else pane.display_status
+        if empty:
+            status_label = ""
+        elif progress and not waiting and pane.display_status != "Needs input":
+            status_label = "Loading…"
+        key = (pane.name, pane.project_name, status_label, pane.child, pane.folder,
+               mode, number, width, icon, graphite)
         if self.last_heading == key:
             return
         self.last_heading = key
         self.set_class(active, "busy")
-        name = pane.name or pane.project_name or ("Lead" if mode == "auto" and self.slot == 0 else pane.folder)
-        if pane.child and width >= 46:
+        self.set_class(waiting, "waiting")
+        name = pane.name or pane.project_name
+        if not name and not empty:
+            name = "Lead" if mode == "auto" and self.slot == 0 else pane.folder
+        if name and pane.child and width >= 46:
             name = "Helper · " + name
         title = Text(no_wrap=True, overflow="ellipsis")
-        title.append(f" Codex {number} ", style=f"bold {INK} on {BADGES[self.slot % len(BADGES)]}")
+        if graphite:
+            title.append(f"{number:02}", style=STONE)
+        else:
+            title.append(f" Codex {number} ", style=f"bold {INK} on {BADGES[self.slot % len(BADGES)]}")
         room = width - title.cell_len
-        status = (
-            icon + " " + safe(pane.display_status)
-            if room >= len(pane.display_status) + 3
-            else icon
-        )
+        status = "" if empty else icon
+        if status and room >= len(status_label) + 3:
+            status += " " + safe(status_label)
         gap = room - len(status)
         if gap > 4:
-            label = Text(safe(compact(name, 80)), style="bold " + WHITE)
+            label = Text(safe(compact(name, 80)), style="bold " + (PAPER if graphite else WHITE))
             label.truncate(gap - 3, overflow="ellipsis", pad=True)
             title.append("  ")
             title.append_text(label)
             title.append(" ")
         else:
             title.append(" " * max(0, gap))
-        title.append(status, style="bold " + status_color(pane))
+        if graphite:
+            color = AMBER if waiting else status_color(pane, graphite=True)
+            title.append(status, style=color)
+        else:
+            title.append(status, style="bold " + status_color(pane))
         self.header_line.update(title)
 
-    def render_pane(self, pane, display, mode, default_model, number):
-        self.render_heading(pane, mode, number)
-        self.picture.show_picture(pane.picture)
-        signature = (id(pane), pane.revision, display, mode, default_model, self.size)
+    def render_pane(self, pane, display, mode, default_model, number, request=""):
+        self.pending_request = request
+        graphite, summary = self.has_class("graphite"), self.has_class("summary")
+        switched = pane is not self.state
+        if switched or (summary and self.history is not None):
+            self.history = None
+            self.viewport.reading_back = False
+            self.viewport.anchor()
+        reading = self.reading
+        loading = self.app.engine.loading_label(pane)
+        self.render_heading(pane, mode, number, loading)
+        self.picture.show_picture(None if summary else pane.picture)
+        signature = (id(pane), pane.revision, display, mode, default_model, self.size,
+                     request, graphite, summary, reading, loading, self.loading_earlier)
         if self.last_signature == signature:
             return
         self.last_signature = signature
-        switched = pane is not self.state
         self.state = pane
-        self.question.display = bool(pane.questions)
-        if pane.questions:
+        controls = graphite and not summary and bool(pane.items or pane.cursor)
+        self.history_button.display = controls and self.size.width >= 43
+        self.history_button.update(" Latest " if reading else " History ")
+        self.history_button.tooltip = (
+            "Return to live output (/history)" if reading
+            else "Review messages and full output in this pane (/history)"
+        )
+        self.earlier_button.display = (
+            controls and self.size.width >= 54 and self.history is not None and self.history["more"]
+        )
+        self.earlier_button.update(" Loading… " if self.loading_earlier else " Earlier ")
+        self.copy_button.display = controls and self.size.width >= 62
+        self.question.display = bool(pane.questions or request)
+        if request:
+            self.question.update(Text(f" Ctrl+R  {request}", no_wrap=True, overflow="ellipsis"))
+            self.question.tooltip = "Review this request"
+        elif pane.questions:
             first = next(iter(pane.questions.values()))
             count = f" ({len(pane.questions)})" if len(pane.questions) > 1 else ""
             line = Text(f" ? Ctrl+R{count}  {compact(first.title, 300)}", no_wrap=True)
             line.truncate(max(1, self.size.width), overflow="ellipsis")
             self.question.update(line)
             self.question.tooltip = Text(first.render())
-        content = transcript(pane, display, mode)
+        content = transcript(pane, display, mode, graphite=graphite, summary=summary,
+                             history=self.history, loading=loading)
         if switched or self.feed.content != content:
             self.feed.update(content)
-            # Reattach on new text even after Page Up. Textual measures wrapped
-            # lines on the next refresh, then keeps the bottom pinned on reflow.
-            if not pane.held:
+            # Only this pane can opt out of following an update.
+            if not pane.held and not reading:
                 self.viewport.scroll_end(animate=False, x_axis=False)
         if pane.reference:
             info = f"{pane.origin}   ·   /open original   ·   /fork request"
@@ -430,9 +647,11 @@ class Panel(Vertical):
                 if not pane.thread
                 else "Continue this chat…"
             )
-        fresh = not (pane.thread or pane.reference or pane.pending)
+        fresh = not (pane.thread or pane.reference or pane.pending or loading)
         self.meta.set_class(fresh, "select-project")
-        if fresh:
+        if loading and not pane.items:
+            info = placeholder = ""
+        elif fresh:
             label = pane.project_name or pane.folder
             info = f"F3  {label}  ·  {model}  ·  {effort_label(pane.effort)}"
             if not pane.project_chosen:
@@ -443,7 +662,8 @@ class Panel(Vertical):
             info = "Scroll paused  ·  /hold   " + info
         if pane.pinned:
             info = "Pinned   " + info
-        self.meta.update(Text(safe(info), style=BLUE if fresh else "#9ab4e8", no_wrap=True, overflow="ellipsis"))
+        tint = STONE if graphite else BLUE if fresh else "#9ab4e8"
+        self.meta.update(Text(safe(info), style=tint, no_wrap=True, overflow="ellipsis"))
         self.meta.tooltip = pane.cwd
         self.editor.placeholder = placeholder
         if switched and self.editor.text != pane.draft:
@@ -776,7 +996,7 @@ class Sessions(Dialog):
                 yield Button("ChatGPT", id="chats")
                 yield Button("Codex Cloud", id="cloud")
             yield Input(placeholder="Search recent sessions…", id="search")
-            yield Static("Loading…", id="result-info", markup=False)
+            yield Static("Loading sessions…", id="result-info", markup=False)
             yield OptionList(id="sessions")
             yield Static("Enter  Open     ↓  Browse     Esc  Back", classes="hints")
 
@@ -785,32 +1005,39 @@ class Sessions(Dialog):
         self.refresh_list()
 
     def refresh_list(self, more=False):
+        if more and not self.cursor:
+            return
         self.generation += 1
-        self.query_one("#result-info", Static).update("Loading…")
+        self.query_one("#result-info", Static).update(
+            "Loading more sessions…" if more else "Loading sessions…"
+        )
+        # Keep the existing page usable. Only its fetch action is pending.
+        cursor, self.cursor = self.cursor if more else None, None
+        if more:
+            self.query_one("#sessions", OptionList).replace_option_prompt_at_index(
+                len(self.rows), Text("Loading…", style=MUTED)
+            )
         key = self.query_one("#search", Input).value.strip()
         self.run_worker(
-            self.load(self.generation, key, more),
+            self.load(self.generation, key, cursor),
             exclusive=True,
             group="library",
             exit_on_error=False,
         )
 
-    async def load(self, generation, term, more):
+    async def load(self, generation, term, previous_cursor):
+        more = bool(previous_cursor)
         try:
             cursor = None
             info = ""
             if self.source == "local":
-                page = await self.engine.server.recent(
-                    term, self.cursor if more else None, limit=50
-                )
+                page = await self.engine.server.recent(term, previous_cursor, limit=50)
                 rows = page["data"]
                 cursor = page.get("nextCursor")
                 info = "Desktop and CLI history · opens in follow mode"
             else:
                 if self.source == "chats":
                     if self.snapshots is None:
-                        import asyncio
-
                         self.snapshots = await asyncio.to_thread(chat_rows)
                     rows = self.snapshots
                     info = "Saved ChatGPT copies · /open original · /import for a newer export"
@@ -852,8 +1079,14 @@ class Sessions(Dialog):
         except Exception as error:
             if self.is_mounted and generation == self.generation:
                 self.query_one("#result-info", Static).update(compact(error, 190))
-                self.query_one("#sessions", OptionList).clear_options()
-                self.rows = []
+                options = self.query_one("#sessions", OptionList)
+                if more and options.option_count == len(self.rows) + 1:
+                    self.cursor = previous_cursor
+                    options.replace_option_prompt_at_index(len(self.rows), Text("Retry loading more", style=TEAL))
+                else:
+                    options.clear_options()
+                    self.rows = []
+                    self.cursor = None
 
     @on(Button.Pressed)
     def switch(self, event):
@@ -863,7 +1096,10 @@ class Sessions(Dialog):
         self.rows = []
         self.query_one("#sessions", OptionList).clear_options()
         search = self.query_one("#search", Input)
-        search.value = ""
+        if self.debounce:
+            self.debounce.stop()
+        with self.prevent(Input.Changed):
+            search.value = ""
         search.focus()
         self.refresh_list()
 
@@ -871,6 +1107,8 @@ class Sessions(Dialog):
     def search(self):
         self.generation += 1
         self.rows = []
+        self.cursor = None
+        self.query_one("#result-info", Static).update("Loading sessions…")
         self.query_one("#sessions", OptionList).clear_options()
         if self.debounce:
             self.debounce.stop()
