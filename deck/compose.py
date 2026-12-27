@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
-import webbrowser
+from itertools import islice
 from pathlib import Path
 
 from . import media
@@ -16,8 +18,49 @@ from .model import compact, safe
 from .rpc import CodexError, process_options
 from .views import Ask, Choose
 
-MEDIA_COMMANDS = {"gallery", "attach", "attachments", "paste-image", "viewer"}
+MEDIA_COMMANDS = {"gallery", "attach", "attachments", "paste-image", "viewer", "preview", "paste-paths"}
 LIMIT = 8
+
+
+def pasted_paths(text):
+    """Recognize literal local paths from terminal drops. Do no I/O before review."""
+    if not isinstance(text, str) or not 0 < len(text) < 32768 or "\0" in text:
+        return []
+    value = text.strip()
+    windows = os.name == "nt" or re.match(r"""["']?[a-zA-Z]:[\\/]""", value)
+    try:
+        parts = shlex.split(value, posix=not windows)
+    except ValueError:
+        return []
+    if (windows and re.match(r"^[a-zA-Z]:[\\/]", value) and not re.search(r'[<>:"|?*\r\n]', value[2:])):
+        parts = [value]  # Some Windows terminal drops omit quotes around a single path.
+    paths = []
+    for part in parts:
+        path = part[1:-1] if windows and part.startswith(('"', "'")) else part
+        if (not path or len(path) > 4096 or len(paths) >= LIMIT or path.startswith(("\\", "//"))
+                or "\n" in path or "\r" in path or ":" in path[2:]
+                or not (re.match(r"^[a-zA-Z]:[\\/]", path)
+                        or (not windows and path.startswith("/") and "/" in path[1:]))):
+            return []
+        paths.append(path)
+    return paths
+
+
+def preview_text(path):
+    """Read a bounded excerpt only after explicit local path selection."""
+    if path.is_dir():
+        with os.scandir(path) as entries:
+            names = [safe(entry.name) for entry in islice(entries, 201)]
+        text = "\n".join(sorted(names[:200], key=str.casefold)) or "(Empty folder)"
+        return text + ("\n… First 200 entries" if len(names) > 200 else "")
+    if not path.is_file():
+        raise ValueError("Expected a local file or folder.")
+    with path.open("rb") as source:
+        data = source.read(65537)
+    if b"\0" in data:
+        return f"Binary file · {path.stat().st_size:,} bytes · Added by path only"
+    text = safe(data[:65536].decode("utf-8-sig", "replace"))
+    return (text or "(Empty file)") + ("\n… First 64 KiB" if len(data) > 65536 else "")
 
 
 def attachment(path, cwd):
@@ -128,13 +171,7 @@ def save_copy(picture, destination):
 class AttachmentsMixin:
     def init_attachments(self):
         self.pictures = []
-        self.viewers = []
         self.scanning = set()
-
-    async def close_viewers(self):
-        await asyncio.gather(*(asyncio.to_thread(viewer.close) for viewer in self.viewers),
-                             return_exceptions=True)
-        self.viewers.clear()
 
     def scan_media(self):
         for pane in self.engine.board.panes:
@@ -193,6 +230,26 @@ class AttachmentsMixin:
         self.notice(f"{len(pane.attachments)} attached to {pane.name or pane.folder} · /attachments to review")
 
     async def media_menu(self, action, pane, arg):
+        if action == "paste-paths":
+            text = arg or await self.dialog(Ask("Attach files", "Paste absolute paths. Quote paths with spaces."))
+            if not text:
+                return
+            paths = pasted_paths(text)
+            if not paths:
+                raise ValueError("Paste up to eight local paths. Quote paths containing spaces.")
+            answer = await self.dialog(Ask(
+                f"Paste to {compact(safe(pane.name or pane.folder), 45)}",
+                "\n".join(safe(path) for path in paths),
+                choices=[("attach", "Attach"), ("text", "Paste as text")],
+            ))
+            if not answer or not self.engine.alive(pane):
+                return
+            if answer == "attach":
+                parts = [await asyncio.to_thread(attachment, path, pane.cwd) for path in paths]
+                self.add_parts(pane, parts)
+            else:
+                self.panels[pane.slot].editor.insert(text)
+            return
         if action == "attach":
             path = arg or await self.dialog(Ask(
                 "Attach to this draft",
@@ -212,9 +269,19 @@ class AttachmentsMixin:
             if not pane.attachments:
                 self.notice("No attachments. Ctrl+O adds a file.")
                 return
-            selected = await self.dialog(Choose("Remove attachment", [
-                (item, describe(item)) for item in pane.attachments
-            ] + [("all", "Remove all")]))
+            options = [(item, "Remove · " + describe(item)) for item in pane.attachments]
+            for part in pane.attachments:
+                if part["type"] == "localImage":
+                    path = part["path"]
+                elif part["type"] == "text" and part["text"].startswith("Local reference: "):
+                    path = part["text"].removeprefix("Local reference: ")
+                else:
+                    continue
+                options.append((("preview", path), "Preview · " + describe(part)))
+            selected = await self.dialog(Choose("Review attachments", options + [("all", "Remove all")]))
+            if isinstance(selected, tuple):
+                await self.media_menu("preview", pane, selected[1])
+                return
             if selected == "all":
                 pane.attachments.clear()
                 pane.attachment_versions.clear()
@@ -223,7 +290,20 @@ class AttachmentsMixin:
                 pane.attachment_versions.pop(selected.get("path"), None)
             pane.change()
             return
-        if action == "gallery":
+        if action == "preview":
+            path = arg or await self.dialog(Ask("Preview", "Path to a local file or directory"))
+            if not path:
+                return
+            part = await asyncio.to_thread(attachment, path, pane.cwd)
+            if part["type"] != "localImage":
+                file = Path(part.get("path") or part["text"].removeprefix("Local reference: "))
+                content = await asyncio.to_thread(preview_text, file)
+                if await self.dialog(Ask(safe(str(file)), content, choices=[(True, "Attach"), (False, "Close")])):
+                    self.add_parts(pane, [part])
+                return
+            images = [media.Picture(part["path"], Path(part["path"]).name, "Preview")]
+            action = "viewer"
+        elif action == "gallery":
             choice = await self.dialog(Gallery(self.pictures, current=pane.picture))
             if not choice:
                 return
@@ -232,18 +312,24 @@ class AttachmentsMixin:
             images = [pane.picture] if pane.picture else self.pictures[-1:]
         if not images:
             raise CodexError("No images available yet. Ctrl+G follows new images.")
+        notes = ""
+        if action in ("viewer", "open"):
+            from .viewer import Review, export, prepare
+
+            sheets = await asyncio.to_thread(prepare, images)
+            result = await self.dialog(Review(sheets, compact(safe(pane.name or pane.folder), 40)))
+            if not result:
+                return
+            action, selected = result
+            paths, notes = await asyncio.to_thread(export, selected, home_dir())
+            images = [media.Picture(path, Path(path).name, "Review") for path in paths]
         current = images[0]
         if action == "attach":
             self.add_parts(pane, [{"type": "localImage", "path": p.path} for p in images])
-        elif action == "viewer":
-            from .viewer import open_viewer
-            def receive(paths):
-                parts = [attachment(path, pane.cwd) for path in paths]
-                if not all(part["type"] == "localImage" for part in parts):
-                    raise ValueError("Only images can be returned.")
-                self.call_from_thread(self.add_parts, pane, parts)
-            handle = await asyncio.to_thread(open_viewer, images, home_dir(), receive)
-            self.viewers.append(handle)
+            if notes:
+                editor = self.panels[pane.slot].editor
+                editor.insert(("\n\n" if editor.text else "") + notes, location=editor.document.end)
+                pane.draft = editor.text
         elif action == "save":
             name = await self.dialog(Ask("Save a copy", "New file path", str(Path.home() / Path(current.path).name)))
             if name:
@@ -252,7 +338,3 @@ class AttachmentsMixin:
         elif action == "copy":
             await asyncio.to_thread(image_clipboard, current.path)
             self.notice("Image copied.")
-        elif action == "open":
-            await asyncio.to_thread(media.read_image, current.path)
-            if not await asyncio.to_thread(webbrowser.open, Path(current.path).as_uri()):
-                self.notice(current.path)

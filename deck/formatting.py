@@ -14,6 +14,7 @@ _SPANS = 512
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}+|~{3,}+)(.*)")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+")
 _LIST = re.compile(r"^([ \t]*)([-+*]|\d{1,9}[.)])[ \t]+")
+_CHECK = re.compile(r"^[ \t]*[-+*] +\[([ xX])\] +")
 _INLINE = re.compile(
     r"(?P<ticks>\x60{1,2})(?P<code>[^\x60]++)(?P=ticks)"
     r"|\*\*(?=\S)(?P<bold>(?:(?!\*\*).)++)(?<!\s)\*\*"
@@ -22,6 +23,14 @@ _INLINE = re.compile(
 )
 _INLINE_CODE = "#ffdc74 on #20284a"
 _LINK = "underline #81eeff"
+_GRAPHITE = {
+    _INLINE_CODE: "#bce2d2 on #282f31", _LINK: "underline #b1d9cc",
+    "#81eeff": "#b1d9cc", "#a7c7ff": "#b6bbc1", "#c6dafd": "#cfd5da",
+    "#b8ff52": "#a9dfbc", "#ff91a3": "#f19f93", "#b8ff90": "#a1d7b6",
+    "bold #32ffcb": "bold #efefec", "bold #c5a4ff": "bold #d4d9de",
+    "bold #81eeff": "bold #a9dfbc", "bold #d6aaff": "bold #c4b7ed",
+    "italic #a3b2d3": "italic #91999e", "#61e9ff": "#bdd7e2", "#ffd46a": "#efd3ab",
+}
 
 
 def _inline(text, line, style=None, nested=False):
@@ -101,7 +110,7 @@ def _code_line(text, line, language):
 
 
 @lru_cache(maxsize=48)
-def _format(value):
+def _format(value, graphite=False):
     text = Text(style="#edf1ff", overflow="fold", no_wrap=False)
     if not value.strip():
         return text.append(value)
@@ -134,10 +143,75 @@ def _format(value):
             _inline(text, line[bullet.end():])
         else:
             _inline(text, line)
+    if graphite:
+        text.style = "#e7eaed"
+        text.spans = [span._replace(style=_GRAPHITE.get(span.style, span.style)) for span in text.spans]
     return text
 
 
-def format_message(value: str) -> Text:
+def format_message(value: str, *, graphite=False) -> Text:
     """Return a fresh, inert Rich Text instance, safe to append or modify."""
     clean = safe(value[-_LIMIT:])
-    return _format(clean).copy()
+    return _format(clean, graphite).copy()
+
+
+def format_plan(value: str, *, graphite=False) -> Text:
+    """Count the reported checklist only. Code samples do not represent work."""
+    message = format_message(value, graphite=graphite)
+    if len(value) > _LIMIT or "… [excerpt]" in value:
+        return message
+    total = done = 0
+    fence = ""
+    for line in value.splitlines():
+        if marker := _FENCE.match(line):
+            delimiter, info = marker.groups()
+            if not fence:
+                fence = delimiter
+            elif delimiter.startswith(fence) and not info.strip():
+                fence = ""
+        elif not fence and (task := _CHECK.match(line)):
+            total += 1
+            done += task[1] != " "
+    if not total:
+        return message
+    bars = int(done * 8 / total)
+    progress = Text("━" * bars, style="#a9dfbc")
+    progress.append("─" * (8 - bars), style="#666f76")
+    progress.append(f"  {done} of {total} checked\n", style="#b6bbc1")
+    progress.append_text(message)
+    return progress
+
+
+def format_diff(value: str, *, preview=False) -> Text:
+    """Style actual reported changes as inert text and keep compact panes short."""
+    lines = safe(value[:_LIMIT]).splitlines()
+    add = sum(line.startswith("+") and not line.startswith("+++") for line in lines)
+    remove = sum(line.startswith("-") and not line.startswith("---") for line in lines)
+    result = Text()
+    if add or remove:
+        result.append(f"+{add}", style="#a9dfbc")
+        result.append(f"  −{remove}", style="#f19f93")
+        if len(value) > _LIMIT or "… [excerpt]" in value:
+            result.append("  excerpt", style="#a8adb5")
+        result.append("\n")
+    if preview:
+        lines = [line for line in lines if not line.startswith(("index ", "--- ", "+++ ", "@@ "))]
+        if add or remove:
+            # Never spend a small preview on hunk context alone.
+            lines = [line for line in lines if line and not line.startswith(" ")]
+    for index, line in enumerate(lines):
+        if preview and index == 4:
+            result.append("… /diff for changes", style="#a8adb5")
+            break
+        color = "#c1c6cc"
+        if line.startswith(("diff --git ", "@@", "--- ", "+++ ")):
+            color = "#a8adb5"
+        elif line.startswith("+"):
+            color = "#a9dfbc"
+        elif line.startswith("-"):
+            color = "#f19f93"
+        if len(result.spans) >= _SPANS:
+            result.append("\n".join(lines[index:]))
+            break
+        result.append(line + ("\n" if index < len(lines) - 1 else ""), style=color)
+    return result

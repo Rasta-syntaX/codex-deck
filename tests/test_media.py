@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -40,6 +41,33 @@ BASE64 = base64.b64encode(SAMPLE).decode("ascii")
 DATA_URL = "data:image/png;base64," + BASE64
 
 
+def sixel_pixels(frame, width, height):
+    """Read the actual painted dots, including six-row bands and run lengths."""
+    header = f'\x1bPq"1;1;{width};{height}'
+    if not frame.startswith(header) or not frame.endswith("\x1b\\"):
+        raise ValueError("Wrong dimensions or delimiters")
+    body = frame[len(header):-2]
+    definition = r"#(\d+);2;(\d+);(\d+);(\d+)"
+    palette = {
+        slot: tuple(round(int(channel) * 255 / 100) for channel in channels)
+        for slot, *channels in re.findall(definition, body)
+    }
+    pixels = [None] * (width * height)
+    for band, line in enumerate(re.sub(definition, "", body).split("-")):
+        for plane in line.split("$"):
+            if not plane:
+                continue
+            slot, dots = re.fullmatch(r"#(\d+)([!-~]+)", plane).groups()
+            dots = re.sub(r"!(\d+)([?-~])", lambda m: m[2] * int(m[1]), dots)
+            if len(dots) > width:
+                raise ValueError("Plane extends beyond frame")
+            for x, mask in enumerate(dots):
+                for dy in range(6):
+                    if (ord(mask) - 63) & (1 << dy):
+                        pixels[(band * 6 + dy) * width + x] = palette[slot]
+    return pixels
+
+
 class MediaTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -53,6 +81,13 @@ class MediaTests(unittest.TestCase):
 
     def collect(self, item):
         return media.collect(item, self.project, self.cache)
+
+    def write_pixels(self, width, height, pixels):
+        rows = b"".join(
+            b"\0" + b"".join(map(bytes, pixels[i:i + width]))
+            for i in range(0, len(pixels), width)
+        )
+        self.image.write_bytes(png(width, height, rows))
 
     def test_live_saved_and_tool_images_share_content_cache(self):
         items = [
@@ -197,6 +232,54 @@ class MediaTests(unittest.TestCase):
         self.image.write_bytes(png(1, 1, b"\x00\x00\x00\x00"))
         self.assertEqual(media.preview(self.image, 2, 1).spans[0].style.color.triplet, (0, 0, 0))
 
+    def test_sixel_preserves_fine_shades_and_edges_across_bands(self):
+        # Subtle shading with a contrasting, single-pixel diagonal.
+        pixels = [
+            (250, 230, 180) if x == y else (31 + x * 3, 70 + x * 3, 95 + x * 3)
+            for y in range(13) for x in range(48)
+        ]
+        self.write_pixels(48, 13, pixels)
+        frame = media.sixel(self.image, 48, 30)
+        rendered = sixel_pixels(frame, 48, 13)
+        # SIXEL uses integer percentages, accurate to within two 8-bit values.
+        errors = (abs(a - b) for p, q in zip(pixels, rendered) for a, b in zip(p, q))
+        self.assertLessEqual(max(errors), 2)
+
+    def test_sixel_adapts_to_many_colors_and_reuses_unchanged_frames(self):
+        pixels = [(30 + x, 90 + y, 120 + x + y) for y in range(32) for x in range(96)]
+        self.write_pixels(96, 32, pixels)
+        frame = media.sixel(self.image, 96, 32)
+        rendered = sixel_pixels(frame, 96, 32)
+        self.assertTrue(64 <= len(set(rendered)) <= 256)
+        errors = (abs(a - b) for p, q in zip(pixels, rendered) for a, b in zip(p, q))
+        self.assertLess(sum(errors) / (3 * len(pixels)), 4)
+        with patch.object(media, "_node", side_effect=FileNotFoundError):
+            self.assertEqual(media.sixel(self.image, 96, 32), frame)
+        self.image.write_bytes(SAMPLE)
+        self.assertNotEqual(media.sixel(self.image, 96, 32), frame)
+
+    def test_sixel_respects_raster_bounds_pan_and_compression(self):
+        for bounds in [(0, 10), (10, 0), (-1, -1)]:
+            self.assertEqual(media.sixel(self.image, *bounds), "")
+        frame = media.sixel(self.image, 81, 17, zoom=8, pan_x=1, pan_y=0)
+        # At 8x the scaled frame is 136 pixels wide. The rightmost 81
+        # contain the last 13 red columns followed by all 68 green columns.
+        row = [(255, 0, 0)] * 13 + [(0, 255, 0)] * 68
+        self.assertTrue(sixel_pixels(frame, 81, 17) == row * 17)
+        large = media.sixel(self.image, 9000, 1200, zoom=8, pan_x=1, pan_y=0)
+        self.assertTrue(large.startswith('\x1bPq"1;1;1200;900'))
+        self.assertLess(len(large), 4096)
+
+    def test_sixel_rejects_control_sequences_or_oversized_worker_output(self):
+        with patch.object(media.subprocess, "run") as worker:
+            for output in [
+                b"\x00\x01\x00\x01#1@\x1b]52;c;bad\a",
+                b'\x00\x01\x00\x01"1;1;200;200#1@',
+                b"\x00\x03\x00\x02#1@",
+            ]:
+                worker.return_value.stdout = output
+                self.assertEqual(media.sixel(self.image, 2, 2), "")
+
     def test_jpeg_browser_capture_and_decoder_failure(self):
         data = subprocess.check_output(
             ["node", "-e", (
@@ -209,6 +292,8 @@ class MediaTests(unittest.TestCase):
         item = {"images": ["data:image/jpeg;base64," + base64.b64encode(data).decode()]}
         picture, = media.collect(item, None, self.cache)
         self.assertGreater(media.preview(picture.path, 1, 1).spans[0].style.color.triplet.red, 240)
+        pixel, = sixel_pixels(media.sixel(picture.path, 1, 1), 1, 1)
+        self.assertGreater(pixel[0], 240)
         with patch.object(media, "_node", side_effect=FileNotFoundError):
             self.assertIn("Preview unavailable", media.preview(picture.path, 4, 2).plain)
 

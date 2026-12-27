@@ -48,6 +48,9 @@ def main():
     parser.add_argument("project", type=Path, nargs="?", default=Path.cwd())
     parser.add_argument("--mode", choices=MODES, default="auto")
     parser.add_argument("--layout", choices=LAYOUTS)
+    interface = parser.add_mutually_exclusive_group()
+    interface.add_argument("--gui", action="store_true", help="open the native Windows or Mac app")
+    interface.add_argument("--native-stdio", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--commands", choices=VIEWS)
     parser.add_argument("--model", default="")
     parser.add_argument(
@@ -119,6 +122,15 @@ def main():
             print("Imported conversations", import_chats(args.import_chatgpt))
         elif args.check or args.models:
             asyncio.run(check(models_only=args.models))
+        elif args.gui:
+            from deck.native import launch
+            launch(project, args)
+        elif args.native_stdio:
+            from deck.graphic import run
+            try:
+                asyncio.run(run(str(project), args))
+            except KeyboardInterrupt:
+                pass
         else:
             release = Deck(
                 str(project),

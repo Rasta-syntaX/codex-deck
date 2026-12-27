@@ -28,6 +28,7 @@ async function main(args) {
       'Codex Deck ' +
         version +
         '\nUsage: codex-deck [project] [options]\n' +
+        '  --gui      Open the native Windows or Mac app\n' +
         '  --setup    Prepare Python and test the bundled interface\n' +
         '  login      Sign in through the included Codex CLI\n' +
         '  --codex-version  Print the included Codex version\n' +

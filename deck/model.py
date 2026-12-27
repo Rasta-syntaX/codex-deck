@@ -521,9 +521,13 @@ class Board:
         self.panes = [PaneState(i, str(cwd), effort=effort) for i in range(4)]
         self.mode = "auto"
         self.placed = set()
+        self.stable_order = False
 
     def display_order(self):
         """Sort the view only. RPC events, editors and drafts keep their original slots."""
+        if self.stable_order:
+            # Only explicit pinning changes the positions of other agents.
+            return (0, *(p.slot for p in sorted(self.panes[1:], key=lambda p: not p.pinned)))
         return (0, *(p.slot for p in sorted(self.panes[1:], key=PaneState.display_key)))
 
     def ensure_capacity(self, count):

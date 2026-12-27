@@ -15,26 +15,57 @@ from .compose import describe, media_versions, verify_attachments
 from .library import chat_rows, cloud_session, home_dir, read_file, show_reference, write_file
 from .model import Board, PaneState, compact, safe
 from .rpc import CodexError, cloud_tasks
+from .routines import checked_text
 from .views import Ask, Choose, Dialog
 
 WORKFLOW_COMMANDS = {"workspace", "queue", "assign", "broadcast"}
 WORKSPACES = "workspaces.json"
+GRAPHICAL_WORKSPACES = "grid-workspaces.json"
 
 
-def workspaces():
+def workspaces(filename=WORKSPACES):
     """Never use a user-provided workspace name as a file path."""
-    rows = read_file(WORKSPACES, None)
-    if rows is None and not (home_dir() / WORKSPACES).exists():
+    rows = read_file(filename, None)
+    if rows is None and not (home_dir() / filename).exists():
         return {}
     if not isinstance(rows, dict):
-        raise CodexError("Cannot read workspaces.json. The file was left untouched.")
+        raise CodexError(f"Cannot read {filename}. The file was left untouched.")
     return rows
 
 
-def snapshot(app):
-    # Deliberate allow-list. Never serialize a pane, its prompts or its credentials.
+def terminal_snapshot(record):
+    """Map a graphical workspace without modifying the original snapshot."""
+    if (not isinstance(record, dict)
+            or record.get("layout") not in ("adaptive", "equal", "focus", "overview")
+            or not isinstance(record.get("panes"), list)
+            or not all(isinstance(row, dict) for row in record["panes"])
+            or type(record.get("selected")) is not int
+            or not 0 <= record["selected"] < len(record["panes"])
+            or not isinstance(record.get("sizes"), dict)):
+        raise CodexError("Invalid graphical workspace. Your current panes are unchanged.")
+    result = deepcopy(record)
+
+    def tracks(axis):
+        values = result["sizes"].get(axis)
+        if (isinstance(values, list) and 2 <= len(values) <= 64 and
+                all(type(n) in (int, float) and 0 < n < 100 for n in values)):
+            return [max(1, round(n*1000)) for n in values]
+        return []
+
+    result["terminal_grid"] = {"columns": tracks("x"), "rows": tracks("y")}
+    if result["layout"] == "focus":
+        result["layout"] = "lead"
+        result["expanded"] = result["selected"]
+        if len(widths := tracks("f")) == 2:
+            result["split"] = min(80, max(25, round(100 * widths[0] / sum(widths))))
+    return result
+
+
+def snapshot(app, *, drafts=False):
+    # The browser and terminal share this allow-list. Saving a draft always
+    # requires a separate, explicit choice. Never serialize an entire pane.
     board = app.engine.board
-    return {
+    record = {
         "layout": app.arrangement, "commands": app.output_mode, "mode": board.mode,
         "split": app.split, "details": app.show_details, "zoomed": app.zoomed,
         "expanded": app.expanded, "selected": app.selected,
@@ -50,6 +81,21 @@ def snapshot(app):
             for p in board.panes
         ],
     }
+    if hasattr(app, "terminal_grid_settings"):
+        record["terminal_grid"] = app.terminal_grid_settings()
+    if drafts:
+        for row, pane in zip(record["panes"], board.panes):
+            if pane.draft.strip():
+                _validate_draft(pane.draft)
+                row["draft"] = pane.draft
+    return record
+
+
+def _validate_draft(text):
+    if not isinstance(text, str) or len(text) > 128_000 or safe(text) != text:
+        raise CodexError("Use a plain text draft of up to 128,000 characters.")
+    if text.strip():
+        checked_text(text, 128_000)
 
 
 async def stage_workspace(engine, rows):
@@ -195,11 +241,18 @@ class WorkflowMixin:
     async def restore_workspace(self, record):
         original = self._workspace_guard()
         engine = self.engine
-        staged = await stage_workspace(engine, record["panes"])
+        if not isinstance(record, dict) or "panes" not in record:
+            raise CodexError("Invalid workspace. Your current panes are unchanged.")
+        with engine.loading_empty("Loading workspace…"):
+            staged = await stage_workspace(engine, record["panes"])
+        for row, pane in zip(record["panes"], staged.panes):
+            text = row.get("draft", "")
+            _validate_draft(text)
+            pane.draft = text
         layout = record.get("layout")
         commands = record.get("commands")
         mode = record.get("mode")
-        if (layout not in ("grid", "lead", "columns", "focus")
+        if (layout not in ("grid", "lead", "columns", "focus", "adaptive", "overview", "equal")
                 or commands not in ("quiet", "compact", "full")
                 or mode not in ("solo", "auto", "live")):
             raise CodexError("Unknown workspace layout or mode.")
@@ -216,6 +269,7 @@ class WorkflowMixin:
                 if pane.usage_path:
                     engine.schedule(engine.read_usage(pane))
         self.arrangement, self.output_mode = layout, commands
+        self.restore_terminal_grid(record.get("terminal_grid"))
         split = record.get("split")
         self.split = split if type(split) is int and 25 <= split <= 80 else 66
         self.show_details, self.zoomed = bool(record.get("details")), bool(record.get("zoomed"))
@@ -226,12 +280,21 @@ class WorkflowMixin:
         engine.preview_access(staged.panes[self.selected])
 
     async def _workspaces(self, arg):
-        rows = workspaces()
         action, _, name = arg.partition(" ")
+        rows = {} if action == "load-grid" else workspaces()
         names = sorted(rows, key=str.casefold)
         if not action or action == "list":
-            options = [("save", "Save current workspace")]
+            options = [
+                ("save", "Save current workspace"),
+                ("save-drafts", "Save workspace with unsent text drafts…"),
+            ]
             options.extend((("load", n), "Open  ·  " + safe(n)) for n in names)
+            try:
+                graphical = sorted(workspaces(GRAPHICAL_WORKSPACES), key=str.casefold)
+            except CodexError as error:
+                self.notice(str(error))
+            else:
+                options.extend((("load-grid", n), "Open graphical copy  ·  " + safe(n)) for n in graphical)
             if names:
                 options.append(("delete", "Forget a workspace…"))
             action = await self.dialog(Choose("Workspaces", options))
@@ -239,12 +302,42 @@ class WorkflowMixin:
                 action, name = action
         if not action:
             return
+        if action == "load-grid":
+            copies = workspaces(GRAPHICAL_WORKSPACES)
+            if not copies:
+                raise CodexError("No graphical workspaces are saved on this device.")
+            if not name:
+                name = await self.dialog(Choose("Graphical workspaces", [(n, safe(n)) for n in copies]))
+                if not name:
+                    return
+            if name not in copies:
+                raise CodexError("Unknown graphical workspace. See /workspace for saved names.")
+            record = terminal_snapshot(copies[name])
+            if any(row.get("draft") for row in record["panes"]):
+                answer = await self.dialog(Ask(
+                    f"Open {safe(name)}?", "This graphical workspace includes unsent text drafts. "
+                    "Choose whether to bring them into this session. The original copy stays unchanged.",
+                    choices=[("all", "With drafts"), ("skip", "Skip drafts"), (None, "Cancel")],
+                ))
+                if answer not in {"all", "skip"}:
+                    return
+                if answer == "skip":
+                    for row in record["panes"]:
+                        row.pop("draft", None)
+            await self.restore_workspace(record)
+            self.notice("Opened a copy. Use /workspace save to keep a terminal snapshot.")
+            return
+        drafts = action == "save-drafts"
+        if drafts:
+            action = "save"
         if action not in {"save", "load", "delete"}:
-            raise CodexError("Use /workspace or /workspace save, load or delete followed by a name.")
+            raise CodexError("Use /workspace or /workspace save, save-drafts, load, load-grid or delete followed by a name.")
         if not name:
             if action == "save":
                 name = await self.dialog(Ask(
-                    "Save workspace", "Name for these sessions, projects and layout. Drafts, queue and access are excluded."
+                    "Save workspace",
+                    "Name for these sessions, projects, layout and text drafts." if drafts else
+                    "Name for these sessions, projects and layout. Drafts, queue and access are excluded."
                 ))
             elif names:
                 name = await self.dialog(Choose("Select workspace", [(n, safe(n)) for n in names]))
@@ -261,7 +354,16 @@ class WorkflowMixin:
             await self.restore_workspace(rows[name])
             self.notice(f"Opened {name}. Nothing was sent.")
             return
-        if name in rows:
+        if drafts:
+            replace = "Replace" if name in rows else "Save"
+            if not await self.dialog(Ask(
+                f"{replace} {name} with drafts?",
+                "All unsent text drafts will be stored as plain text on this device. "
+                "Leave out credentials and sensitive details. Attachments, queue and access are excluded.",
+                choices=[(True, replace + " with drafts"), (False, "Cancel")],
+            )):
+                return
+        elif name in rows:
             verb = "Replace" if action == "save" else "Forget"
             if not await self.dialog(Ask(
                 f"{verb} {name}?", "Only the saved workspace changes. Conversations stay in F2.",
@@ -271,7 +373,7 @@ class WorkflowMixin:
         if workspaces() != rows:
             raise CodexError("Saved workspaces changed. Reopen /workspace.")
         if action == "save":
-            rows[name] = snapshot(self)
+            rows[name] = snapshot(self, drafts=drafts)
         else:
             del rows[name]
         write_file(WORKSPACES, rows)

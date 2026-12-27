@@ -247,3 +247,65 @@ Dialog { align: center middle; background: #040516 70%; }
 #pair-hint { width: 1fr; height: 1; color: #acbee6; }
 #pair-actions Button { width: 12; min-width: 8; margin-left: 1; }
 #pair-apply { background: #145743; color: #baff70; }
+
+/* Stable layouts keep colour for decisions, focus and active work. */
+Screen.graphite { background: #0e1012; color: #efefec; }
+Screen.graphite #top, Screen.graphite #bottom { background: #0e1012; color: #a8adb5; }
+Screen.graphite #brand { color: #efefec; }
+Screen.graphite #top #bar-commands, Screen.graphite #top #bar-mode,
+Screen.graphite #top #bar-model, Screen.graphite #top #bar-zoom,
+Screen.graphite.compact-bar #top #bar-sessions, Screen.graphite.compact-bar #top #bar-folder,
+Screen.graphite #top #bar-details { display: none; }
+Screen.graphite #top #bar-layout { display: block; }
+Screen.graphite.tiny-bar #top #bar-layout { display: none; }
+Screen.graphite #top Button, Screen.graphite #top #bar-access,
+Screen.graphite #top #bar-layout, Screen.graphite #top #bar-gallery {
+    background: #202327;
+    color: #c6cbd1;
+}
+Screen.graphite #top Button:hover, Screen.graphite #top Button:focus {
+    background: #353a40;
+    color: #efefec;
+}
+Screen.graphite #top #bar-inbox.waiting { color: #261d13; background: #ffcb81; }
+Screen.graphite #top #bar-lock.locked { color: #a9dfbc; background: #283832; }
+.history-control, .copy-control, .earlier-control {
+    width: auto;
+    height: 1;
+    color: #a8adb5;
+    margin-left: 1;
+}
+.history-control:hover, .copy-control:hover, .earlier-control:hover {
+    color: #a9dfbc;
+    background: #283832;
+}
+Screen.graphite #details, Screen.graphite #usage-summary,
+Screen.graphite #usage-list, Screen.graphite #usage-breakdown {
+    background: #17191c;
+    scrollbar-color: #535a63;
+    scrollbar-background: #17191c;
+}
+Screen.graphite #details { border: round #383d40; }
+Screen.graphite #usage-breakdown { border-top: solid #383d40; }
+Screen.graphite #usage-list > .option-list--option-highlighted { background: #283832; }
+Screen.graphite .panel { background: #17191c; border: round #383d40; }
+Screen.graphite .panel.selected { background: #1a1d20; border: round #809589; }
+Screen.graphite .panel.waiting { border: round #c29a62; }
+Screen.graphite .panel.drop-target { border: round #a9dfbc; background: #25302c; }
+Screen.graphite .panel.expanded { border-right: thick #a9dfbc; border-subtitle-color: #a9dfbc; }
+Screen.graphite .panel .expand { background: transparent; color: #a8adb5; }
+Screen.graphite .panel .expand:hover, Screen.graphite .heading:hover,
+Screen.graphite .select-project:hover { background: #2c3034; color: #efefec; }
+Screen.graphite .question { background: #392e21; color: #ffcb81; }
+Screen.graphite .question:hover { background: #ffcb81; color: #261d13; }
+Screen.graphite .viewport { scrollbar-background: #17191c; scrollbar-color: #535a63; }
+Screen.graphite .feed { content-align: left top; }
+Screen.graphite Composer { height: 2; background: #131517; border-left: tall #383d40; }
+Screen.graphite Composer:focus { border-left: tall #a9dfbc; background: #121416; }
+Screen.graphite Composer > .text-area--cursor { background: #a9dfbc; color: #0e1012; }
+Screen.graphite.short Composer, Screen.graphite.dense Composer, .panel.summary Composer {
+    height: 1;
+}
+.panel.graphite .meta { display: none; }
+.panel.graphite.selected .meta { display: block; }
+Screen.dense .panel.graphite.selected .meta, .panel.graphite.selected.summary .meta { display: none; }

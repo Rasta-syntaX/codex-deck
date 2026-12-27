@@ -15,6 +15,7 @@ from textual.widgets import Button, Static
 
 from . import media
 from .model import compact, safe
+from .terminal_images import Bitmap, supports_sixel as _supports_sixel
 
 
 def _stamp(picture):
@@ -33,16 +34,19 @@ def _name(picture):
 class _PictureView(Static):
     """Coalesce reflows and ignore decodes that finish after the user navigates."""
 
+    use_bitmap = True
+
     DEFAULT_CSS = """
     _PictureView {
         width: 1fr; height: 1fr;
-        background: #080c1c; content-align: center middle;
+        background: #101214; content-align: center middle;
     }
     """
 
     def __init__(self, **kwargs):
         super().__init__(markup=False, **kwargs)
         self.picture = None
+        self.bitmap = None
         self.request = None
         self.zoom = 1
         self.pan = (0.5, 0.5)
@@ -57,16 +61,20 @@ class _PictureView(Static):
         if not picture or not width or not height:
             if self.request is not None:
                 self.request = None
+                self.bitmap = None
                 self.update("")
             return
         # Pane headers repaint on every spinner tick, even for unchanged images.
-        frame = (picture, width, height, self.zoom, self.pan)
+        images = getattr(self.app, "terminal_images", None)
+        cell = images.cell if self.use_bitmap and images and images.enabled else None
+        frame = (picture, width, height, self.zoom, self.pan, cell)
         now = time.monotonic()
         if self.request and self.request[0] == frame and now < self.check_after:
             return
         self.check_after = now + 0.45
         request = (frame, _stamp(picture))
         if request != self.request:
+            self.bitmap = None
             if not self.request or self.request[0][0] != picture:
                 self.update("Loading…")
             self.request = request
@@ -75,15 +83,28 @@ class _PictureView(Static):
     @work(exclusive=True)
     async def decode(self, request):
         await asyncio.sleep(0.06)
-        picture, width, height, zoom, pan = request[0]
+        picture, width, height, zoom, pan, cell = request[0]
+        bitmap = None
         try:
-            preview = await asyncio.to_thread(
-                media.preview, picture.path, width, height, zoom=zoom, pan_x=pan[0], pan_y=pan[1]
-            )
+            options = dict(zoom=zoom, pan_x=pan[0], pan_y=pan[1])
+            if cell:
+                data = await asyncio.to_thread(
+                    media.sixel, picture.path, width * cell[0], height * cell[1], **options
+                )
+                bitmap = Bitmap.decode(data, (width, height), cell)
+                preview = "" if bitmap else Text("Preview unavailable · Try PNG or JPEG")
+            else:
+                preview = await asyncio.to_thread(media.preview, picture.path, width, height, **options)
         except Exception:
-            preview = Text("Preview unavailable · V for viewer")
+            preview = Text("Preview unavailable · Try PNG or JPEG")
         if request == self.request and self.is_mounted:
-            self.update(preview, layout=False)
+            if bitmap:
+                self.bitmap = bitmap
+                self.app.terminal_images.views.add(self)
+            self.present(preview)
+
+    def present(self, preview):
+        self.update(preview, layout=False)
 
 
 class InlinePicture(_PictureView):
@@ -92,9 +113,8 @@ class InlinePicture(_PictureView):
     DEFAULT_CSS = """
     InlinePicture {
         height: 8; max-height: 38%; width: 1fr;
-        border-top: solid #495482; border-title-color: #81eeff;
+        border-top: solid #4a5054; border-title-color: #a9dfbc;
     }
-    InlinePicture:hover { border-top: solid #32ffcb; border-title-color: #b8ff52; }
     InlinePicture.collapsed { border: none; }
     """
 
@@ -108,13 +128,20 @@ class InlinePicture(_PictureView):
         if picture != self.picture:
             self.display = bool(picture)
             if picture:
+                # Keep the cue in the caption. A tooltip or hover border
+                # repaints the cells underneath the terminal image.
                 self.border_title = Text(f"Ctrl+G  {_name(picture)}")
-                self.tooltip = Text("Open gallery · " + _name(picture))
         if picture and self.is_mounted and hasattr(self.parent, "viewport"):
             # Share space with the transcript without taking its last two rows
             # from short panes, e.g. when a question bar becomes visible.
             room = self.parent.viewport.region.height + self.region.height
-            budget = min(8, max(0, room - 2))
+            images = getattr(self.app, "terminal_images", None)
+            if images and not images.cell and not self.app.is_headless:
+                # Text-only terminals get a compact gallery link, not a mosaic.
+                limit = 1
+            else:
+                limit = 12 if images and images.cell else 8
+            budget = min(limit, max(0, room - 2))
             if budget != self._height_budget:
                 self._height_budget = budget
                 self.styles.height = budget
@@ -126,15 +153,6 @@ class InlinePicture(_PictureView):
             event.stop()
             self.app.action_pane(self.slot)
             self.app.action_menu("gallery")
-
-
-def _supports_sixel(env):
-    """Never probe the terminal by consuming input meant for the editor."""
-    if "CODEX_DECK_SIXEL" in env:
-        return env["CODEX_DECK_SIXEL"] == "1"
-    if env.get("TMUX") or env.get("STY"):
-        return False
-    return bool(env.get("WT_SESSION")) or env.get("TERM_PROGRAM") in ("WezTerm", "iTerm.app", "foot")
 
 
 def _write_sixel(driver, data, rows):
@@ -175,10 +193,11 @@ class _NativePicture(ModalScreen):
     @work(exclusive=True)
     async def draw(self, size):
         await asyncio.sleep(0.08)
+        cell = getattr(getattr(self.app, "terminal_images", None), "cell", None) or (7, 14)
         try:
             data = await asyncio.to_thread(
-                media.sixel, self.picture.path, min(size.width * 7, 1200),
-                min(max(1, size.height - 3) * 14, 900),
+                media.sixel, self.picture.path, min(size.width * cell[0], 1200),
+                min(max(1, size.height - 3) * cell[1], 900),
                 zoom=self.zoom, pan_x=self.pan[0], pan_y=self.pan[1],
             )
         except Exception:
@@ -211,12 +230,12 @@ _ACTIONS = [
     ("out", "minus", "−  Out", "−"),
     ("in", "plus,equals", "+  In", "+"),
     ("fit", "0", "0 Fit", "Fit"),
-    ("native", "x", "X Sixel", "Sixel"),
-    ("viewer", "v", "V Viewer", "View"),
+    ("native", "x", "X Full size", "Full"),
+    ("viewer", "v", "V Annotate", "Mark up"),
     ("attach", "a", "A Attach", "Add"),
     ("copy", "y", "Y Copy", "Copy"),
     ("save", "s", "S Save", "Save"),
-    ("open", "o", "O Open", "Open"),
+    ("open", "o", "O Inspect", "View"),
     ("close", "escape", "Esc Close", "Esc"),
 ]
 
@@ -225,26 +244,26 @@ class Gallery(ModalScreen):
     """Follow new frames until the user starts choosing, comparing or zooming."""
 
     DEFAULT_CSS = """
-    Gallery { align: center middle; background: #040516 80%; }
+    Gallery { align: center middle; background: #0e1012 80%; }
     Gallery #media-box {
-        width: 98%; height: 96%; border: round #a26cff;
-        background: #10132b; padding: 0 1;
+        width: 98%; height: 96%; border: round #788e80;
+        background: #17191c; padding: 0 1;
     }
-    Gallery #media-info { height: 1; color: #32ffcb; text-style: bold; }
-    Gallery #media-hint { height: 1; color: #acbee6; }
+    Gallery #media-info { height: 1; color: #a9dfbc; text-style: bold; }
+    Gallery #media-hint { height: 1; color: #bec7cb; }
     Gallery #media-frames { height: 1fr; }
-    Gallery .media-title { height: 1; color: #edf1ff; background: #182145; }
+    Gallery .media-title { height: 1; color: #efefec; background: #22262b; }
     Gallery #media-pair { margin-left: 1; }
     Gallery #media-controls {
         height: 3; grid-size: 5 3; grid-columns: 1fr; grid-rows: 1; grid-gutter: 0 1;
     }
     Gallery #media-controls Button {
         min-width: 1; width: 1fr; height: 1; padding: 0;
-        background: #182145; border: none; color: #81eeff; text-style: none;
+        background: #24272a; border: none; color: #cad1d6; text-style: none;
     }
-    Gallery #media-controls Button.checked { color: #b8ff52; background: #185244; }
+    Gallery #media-controls Button.checked { color: #a9dfbc; background: #224333; }
     Gallery #media-controls Button:focus, Gallery #media-controls Button:hover {
-        background: #49376e; color: #f3ff8e;
+        background: #3f3a31; color: #ffcb81;
     }
     Gallery #media-controls Button:disabled { color: #667395; }
     Gallery.tiny #media-box { width: 100%; height: 100%; border: none; padding: 0; }
@@ -259,6 +278,8 @@ class Gallery(ModalScreen):
         for key in ("left", "right", "up", "down")
     ]
 
+    frame_class = _PictureView
+
     def __init__(self, pictures, current=None):
         super().__init__()
         self.pictures = pictures
@@ -271,8 +292,8 @@ class Gallery(ModalScreen):
         self.seen = None
         self.info = Static(id="media-info")
         self.hint = Static(id="media-hint")
-        self.left = _PictureView()
-        self.right = _PictureView()
+        self.left = self.frame_class()
+        self.right = self.frame_class()
         self.title_a = Static(classes="media-title")
         self.title_b = Static(classes="media-title")
         self.pair = Vertical(self.title_b, self.right, id="media-pair")

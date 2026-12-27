@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .library import browser_rows, cloud_session, show_reference
@@ -78,6 +79,8 @@ class Engine:
         self.online = False
         self.needs_login = False
         self.status = "Connecting"
+        self.starting = False
+        self._loads = {}
         self.tasks = set()
         self.seen_live = set()
         self.checked = {}
@@ -89,6 +92,35 @@ class Engine:
         self.browser_since = time.time() - 30
         self.checking_browser = False
         self.dismissed = set()
+
+    def loading_label(self, pane):
+        """Only cover empty slots. An earlier-page request keeps the current text."""
+        if pane.pending and pane.status == "Loading":
+            return "Loading conversation…"
+        for target, label in reversed(self._loads.values()):
+            if target is pane:
+                return label
+            if target is None and pane.available and not pane.items:
+                return label
+        if self.starting and pane.available and not pane.items:
+            return "Loading sessions…"
+        return ""
+
+    @contextmanager
+    def loading_empty(self, label="Loading sessions…", *, pane=None):
+        # Independent tokens let overlapping requests complete in either order.
+        token = object()
+        self._loads[token] = pane, label
+        try:
+            yield
+        finally:
+            del self._loads[token]
+
+    def _schedule_load(self, job, label, pane=None):
+        # Publish before the next paint, even while a child awaits a lookup slot.
+        task = self.schedule(job)
+        self._loads[task] = pane, label
+        task.add_done_callback(self._loads.pop)
 
     async def poll_browser(self):
         if self.checking_browser or self.closed:
@@ -155,6 +187,10 @@ class Engine:
             pane.change()
 
     async def connect(self):
+        with self.loading_empty():
+            await self._connect()
+
+    async def _connect(self):
         self.status = "Connecting"
         try:
             await self.server.connect()
@@ -249,7 +285,7 @@ class Engine:
             child.model = descriptor.get("model") or owner.model
             child.effort = descriptor.get("reasoningEffort") or owner.effort
             self.bind_usage(child, descriptor)
-            self.schedule(self.refresh_agent(child))
+            self._schedule_load(self.refresh_agent(child), "Loading conversation…", child)
         return child
 
     def helper_finished(self, child):
@@ -428,6 +464,7 @@ class Engine:
                 await self._refresh_agent(child)
 
     async def _refresh_agent(self, child):
+        preview = ""
         try:
             info = await self.server.call(
                 "thread/read", {"threadId": child.thread, "includeTurns": False}
@@ -440,8 +477,7 @@ class Engine:
             child.effort = thread.get("reasoningEffort") or child.effort
             if thread.get("agentRole") or thread.get("agentNickname"):
                 child.name = agent_label(thread)
-            if thread.get("preview") and not child.items:
-                child.log(compact(thread["preview"], 1400), "Assignment")
+            preview = thread.get("preview")
             child.change()
             if not child.turn:
                 before = child.revision
@@ -451,6 +487,8 @@ class Engine:
         except CodexError:
             # The initial spawn notification can precede persistence of the first turn.
             pass
+        if preview and not child.items and self.alive(child):
+            child.log(compact(preview, 1400), "Assignment")
         await self.read_usage(child)
 
     async def pick(self, slot, row, preview=False, children=True):
@@ -472,7 +510,8 @@ class Engine:
             raise CodexError("That session is already on the board.")
         current.pending = True
         prior = current.status
-        current.set_status("Loading")
+        if not preview or self.starting:
+            current.set_status("Loading")
         try:
             history = await self.server.history(ident)
             if not self.alive(current) or current.draft or current.attachments or self.board.find(ident):
@@ -502,11 +541,12 @@ class Engine:
                 self.schedule(self.read_usage(pane))
             self.seen_live.add(ident)
             if slot == 0 and children and self.board.mode != "solo":
-                self.schedule(self.find_children(pane, initial=True))
+                self._schedule_load(self.find_children(pane, initial=True), "Loading agents…")
             return pane
         finally:
             current.pending = False
-            current.set_status(prior)
+            if current.status == "Loading":
+                current.set_status(prior)
 
     async def find_children(self, pane, initial=False):
         if not pane.thread:
@@ -534,8 +574,9 @@ class Engine:
     async def more(self, pane):
         if not pane.cursor:
             raise CodexError("No earlier turns in this session.")
-        history = await self.server.history(pane.thread, cursor=pane.cursor)
-        pane.load_history(history, older=True)
+        with self.loading_empty("Loading earlier messages…", pane=pane):
+            history = await self.server.history(pane.thread, cursor=pane.cursor)
+            pane.load_history(history, older=True)
 
     async def follow(self, pane):
         ident = pane.thread
@@ -560,6 +601,10 @@ class Engine:
                     await self.read_usage(pane)
 
     async def load_live(self, manual=False):
+        with self.loading_empty() if manual else nullcontext():
+            await self._load_live(manual)
+
+    async def _load_live(self, manual):
         rows = (await self.server.recent(limit=12))["data"]
         now = time.time()
         for row in sorted(rows, key=lambda x: x.get("updatedAt") or 0, reverse=True):
